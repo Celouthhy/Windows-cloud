@@ -1,0 +1,35 @@
+name: Debian 13
+
+on:
+  workflow_dispatch:
+
+jobs:
+  debian:
+    runs-on: ubuntu-24.04
+
+    container:
+      image: debian:trixie
+
+    timeout-minutes: 350
+
+    steps:
+      - name: Identify system
+        run: cat /etc/os-release
+
+      - name: Update Debian
+        run: |
+          apt-get update
+          apt-get upgrade -y
+
+      - name: Install tools
+        run: |
+          apt-get install -y \
+            curl wget git nano \
+            sudo ca-certificates \
+            dbus dbus-x11
+
+      - name: Show system information
+        run: |
+          uname -a
+          free -h
+          df -h
