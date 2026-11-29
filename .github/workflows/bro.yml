@@ -26,8 +26,10 @@ jobs:
           fi
           sudo useradd -m -s /bin/bash -G sudo ubuntu-rdp || true
           echo "ubuntu-rdp:$RDP_PASSWORD" | sudo chpasswd
-          echo "xfce4-session" > /home/ubuntu-rdp/.xsession
+          echo "xfce4-session" | sudo tee /home/ubuntu-rdp/.xsession >/dev/null
           sudo chown ubuntu-rdp:ubuntu-rdp /home/ubuntu-rdp/.xsession
+          sudo chmod 700 /home/ubuntu-rdp
+          sudo chmod 700 /home/ubuntu-rdp/.xsession
 
       - name: Install Tailscale
         run: curl -fsSL https://tailscale.com/install.sh | sudo sh
