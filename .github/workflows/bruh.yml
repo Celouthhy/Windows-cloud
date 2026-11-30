@@ -1,0 +1,42 @@
+name: macOS + Tailscale
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-ssh:
+    runs-on: macos-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Install Tailscale
+        run: brew install tailscale
+
+      - name: Connect Tailscale
+        env:
+          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          sudo tailscale up --authkey="$TAILSCALE_AUTHKEY" --hostname="gh-runner-$GITHUB_RUN_ID"
+          for i in {1..12}; do
+            IP=$(tailscale ip -4)
+            [ -n "$IP" ] && break
+            sleep 5
+          done
+          echo "TAILSCALE_IP=$IP" >> "$GITHUB_ENV"
+          tailscale status
+
+      - name: Enable SSH
+        env:
+          MAC_SSH_PASSWORD: ${{ secrets.MAC_SSH_PASSWORD }}
+        run: |
+          sudo dscl . -passwd /Users/runner "$MAC_SSH_PASSWORD"
+          sudo systemsetup -setremotelogin on
+          echo "SSH address: $(tailscale ip -4)"
+          echo "Username: runner"
+
+      - name: Keep runner alive
+        run: |
+          while true; do
+            echo "[$(date)] macOS runner active"
+            sleep 300
+          done
