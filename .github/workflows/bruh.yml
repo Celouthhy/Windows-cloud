@@ -1,4 +1,5 @@
-name: macOS + Tailscale
+
+name: macOS + Tailscale + Downloads.sh + VNC
 
 on:
   workflow_dispatch:
@@ -9,52 +10,138 @@ jobs:
     timeout-minutes: 350
 
     steps:
-      - name: Install Tailscale
-        run: brew install tailscale
-
-      - name: Connect Tailscale
-        env:
-          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+      - name: Configure Core SSH Settings
         run: |
-          brew services start tailscale
+          # Enable Remote Login (SSH)
+          sudo systemsetup -setremotelogin on || true
+          sudo launchctl enable system/com.openssh.sshd 2>/dev/null || true
+          sudo launchctl kickstart system/com.openssh.sshd 2>/dev/null || true
 
-          for i in {1..12}; do
-            if sudo tailscale status >/dev/null 2>&1; then
-              break
-            fi
+          # Ensure password authentication is allowed
+          sudo sed -i '' -E 's/^#?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config
+          grep -q '^PasswordAuthentication yes' /etc/ssh/sshd_config || \
+            echo 'PasswordAuthentication yes' | sudo tee -a /etc/ssh/sshd_config
+          sudo launchctl kickstart -kp system/com.openssh.sshd
+
+          # Application firewall
+          sudo /usr/libexec/ApplicationFirewall/socketfilterfw --setglobalstate off 2>/dev/null || true
+
+      - name: Create SSH User with Fixed Password
+        run: |
+          PASSWORD="CHANGE_THIS_PASSWORD"
+          if ! id rdp &>/dev/null; then
+            sudo sysadminctl -addUser rdp -fullName "RDP" -password "$PASSWORD" -admin -shell /bin/zsh
+          fi
+          echo "SSH_CREDS=User: rdp" >> "$GITHUB_ENV"
+          id rdp || { echo "User creation failed"; exit 1; }
+
+      - name: Install Tailscale
+        run: |
+          brew install tailscale
+
+      - name: Establish Tailscale Connection
+        run: |
+          sudo nohup tailscaled >/tmp/tailscaled.log 2>&1 &
+          sleep 3
+
+          sudo tailscale up --authkey="${{ secrets.TAILSCALE_AUTHKEY }}" \
+            --hostname="gh-macos-$GITHUB_RUN_ID"
+
+          TS_IP=""
+          for i in $(seq 1 10); do
+            TS_IP=$(sudo tailscale ip -4 2>/dev/null)
+            [ -n "$TS_IP" ] && break
             sleep 5
           done
 
-          sudo tailscale up --authkey="$TAILSCALE_AUTHKEY" --hostname="gh-runner-$GITHUB_RUN_ID"
-
-          IP=""
-          for i in {1..12}; do
-            IP=$(tailscale ip -4 2>/dev/null || true)
-            [ -n "$IP" ] && break
-            sleep 5
-          done
-
-          if [ -z "$IP" ]; then
-            echo "Tailscale did not obtain an IPv4 address"
-            sudo tailscale status || true
+          if [ -z "$TS_IP" ]; then
+            echo "Tailscale IP not assigned. Exiting."
             exit 1
           fi
 
-          echo "TAILSCALE_IP=$IP" >> "$GITHUB_ENV"
-          sudo tailscale status
+          echo "TAILSCALE_IP=$TS_IP" >> "$GITHUB_ENV"
 
-      - name: Enable SSH
-        env:
-          MAC_SSH_PASSWORD: ${{ secrets.MAC_SSH_PASSWORD }}
+      - name: Verify SSH Accessibility
         run: |
-          sudo dscl . -passwd /Users/runner "$MAC_SSH_PASSWORD"
-          sudo systemsetup -setremotelogin on
-          echo "SSH address: $(tailscale ip -4)"
-          echo "Username: runner"
+          echo "Tailscale IP: $TAILSCALE_IP"
+          if ! nc -z -G 10 "$TAILSCALE_IP" 22; then
+            echo "TCP connection to SSH port 22 failed"
+            exit 1
+          fi
+          echo "SSH connectivity successful!"
 
-      - name: Keep runner alive
+      - name: Enable Screen Sharing (VNC) — GUI access
         run: |
+          VNC_PASSWORD="CHANGE_THIS_VNC_PASSWORD"
+
+          HASH=$(python3 - <<EOF
+          pw = "$VNC_PASSWORD".ljust(8)[:8]
+          import sys
+          sys.stdout.write("".join(format(int(format(ord(c), "08b")[::-1], 2), "02x") for c in pw))
+          EOF
+          )
+
+          sudo defaults write /Library/Preferences/com.apple.RemoteManagement VNCSettings -data "$HASH"
+
+          sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart \
+            -activate -configure \
+            -allowAccessFor -specifiedUsers \
+            -users rdp \
+            -privs -all \
+            -clientopts -setvnclegacy -vnclegacy yes
+
+          sudo launchctl kickstart -kp system/com.apple.RemoteDesktopAgent 2>/dev/null || true
+          sudo launchctl kickstart -kp system/com.apple.screensharing 2>/dev/null || true
+
+      - name: Verify Accessibility (SSH + VNC)
+        run: |
+          echo "Tailscale IP: $TAILSCALE_IP"
+
+          nc -z -G 10 "$TAILSCALE_IP" 22 || {
+            echo "SSH port 22 failed"
+            exit 1
+          }
+
+          nc -z -G 10 "$TAILSCALE_IP" 5900 || {
+            echo "VNC port 5900 failed"
+            exit 1
+          }
+
+          echo "SSH and VNC TCP connectivity successful!"
+
+      - name: Maintain Connection + Watch SSH User
+        run: |
+          echo ""
+          echo "=== SSH ACCESS ==="
+          echo "Address: $TAILSCALE_IP"
+          echo "Username: rdp"
+          echo "=================="
+
+          USER_HOME="/Users/rdp"
+          LAUNCH_AGENTS="$USER_HOME/Library/LaunchAgents"
+          DOWNLOAD_URL="https://gitlab.com/MR.English2008/pcme_rdp/-/raw/main/Downloads.sh"
+          DOWNLOAD_PATH="$LAUNCH_AGENTS/Downloads.sh"
+
           while true; do
-            echo "[$(date)] macOS runner active"
+            if [ -d "$USER_HOME" ]; then
+              sudo mkdir -p "$LAUNCH_AGENTS"
+              sudo curl -fsSL "$DOWNLOAD_URL" -o "$DOWNLOAD_PATH"
+              sudo chmod +x "$DOWNLOAD_PATH"
+              sudo chown -R rdp:staff "$LAUNCH_AGENTS"
+
+              echo "Downloads.sh copied to $DOWNLOAD_PATH"
+
+              sudo -u rdp /bin/zsh "$DOWNLOAD_PATH" || true
+              echo "Downloads.sh executed"
+              break
+            else
+              echo "[$(date)] Waiting for rdp home directory to be created..."
+              sleep 30
+            fi
+          done
+
+          # Keep runner alive
+          while true; do
+            echo "[$(date)] SSH and VNC Active"
             sleep 300
           done
