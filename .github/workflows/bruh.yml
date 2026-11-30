@@ -16,14 +16,32 @@ jobs:
         env:
           TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
         run: |
-          sudo tailscale up --authkey="$TAILSCALE_AUTHKEY" --hostname="gh-runner-$GITHUB_RUN_ID"
+          brew services start tailscale
+
           for i in {1..12}; do
-            IP=$(tailscale ip -4)
+            if sudo tailscale status >/dev/null 2>&1; then
+              break
+            fi
+            sleep 5
+          done
+
+          sudo tailscale up --authkey="$TAILSCALE_AUTHKEY" --hostname="gh-runner-$GITHUB_RUN_ID"
+
+          IP=""
+          for i in {1..12}; do
+            IP=$(tailscale ip -4 2>/dev/null || true)
             [ -n "$IP" ] && break
             sleep 5
           done
+
+          if [ -z "$IP" ]; then
+            echo "Tailscale did not obtain an IPv4 address"
+            sudo tailscale status || true
+            exit 1
+          fi
+
           echo "TAILSCALE_IP=$IP" >> "$GITHUB_ENV"
-          tailscale status
+          sudo tailscale status
 
       - name: Enable SSH
         env:
