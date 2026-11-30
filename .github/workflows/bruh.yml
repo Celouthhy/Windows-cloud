@@ -1,5 +1,5 @@
 
-name: macOS + Tailscale + Downloads.sh + VNC
+name: macOS + Tailscale + SSH + VNC
 
 on:
   workflow_dispatch:
@@ -17,45 +17,67 @@ jobs:
           sudo launchctl enable system/com.openssh.sshd 2>/dev/null || true
           sudo launchctl kickstart system/com.openssh.sshd 2>/dev/null || true
 
-          # Ensure password authentication is allowed
+          # Enable password authentication
           sudo sed -i '' -E 's/^#?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config
           grep -q '^PasswordAuthentication yes' /etc/ssh/sshd_config || \
             echo 'PasswordAuthentication yes' | sudo tee -a /etc/ssh/sshd_config
+
           sudo launchctl kickstart -kp system/com.openssh.sshd
 
-          # Application firewall
-          sudo /usr/libexec/ApplicationFirewall/socketfilterfw --setglobalstate off 2>/dev/null || true
-
-      - name: Create SSH User with Fixed Password
+      - name: Create SSH User
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
         run: |
-          PASSWORD="CHANGE_THIS_PASSWORD"
-          if ! id rdp &>/dev/null; then
-            sudo sysadminctl -addUser rdp -fullName "RDP" -password "$PASSWORD" -admin -shell /bin/zsh
+          if [ -z "$RDP_PASSWORD" ]; then
+            echo "RDP_PASSWORD secret is missing"
+            exit 1
           fi
-          echo "SSH_CREDS=User: rdp" >> "$GITHUB_ENV"
-          id rdp || { echo "User creation failed"; exit 1; }
+
+          if ! id rdp >/dev/null 2>&1; then
+            sudo sysadminctl -addUser rdp \
+              -fullName "RDP" \
+              -password "$RDP_PASSWORD" \
+              -admin \
+              -shell /bin/zsh
+          fi
+
+          id rdp || {
+            echo "User creation failed"
+            exit 1
+          }
+
+          echo "SSH user ready: rdp"
 
       - name: Install Tailscale
         run: |
           brew install tailscale
 
       - name: Establish Tailscale Connection
+        env:
+          TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
         run: |
+          if [ -z "$TS_AUTHKEY" ]; then
+            echo "TAILSCALE_AUTHKEY secret is missing"
+            exit 1
+          fi
+
           sudo nohup tailscaled >/tmp/tailscaled.log 2>&1 &
           sleep 3
 
-          sudo tailscale up --authkey="${{ secrets.TAILSCALE_AUTHKEY }}" \
-            --hostname="gh-macos-$GITHUB_RUN_ID"
+          sudo tailscale up \
+            --authkey="$TS_AUTHKEY" \
+            --hostname="mac-runner-$GITHUB_RUN_ID"
 
           TS_IP=""
+
           for i in $(seq 1 10); do
-            TS_IP=$(sudo tailscale ip -4 2>/dev/null)
+            TS_IP=$(sudo tailscale ip -4 2>/dev/null | head -n 1)
             [ -n "$TS_IP" ] && break
             sleep 5
           done
 
           if [ -z "$TS_IP" ]; then
-            echo "Tailscale IP not assigned. Exiting."
+            echo "Tailscale IP not assigned"
             exit 1
           fi
 
@@ -64,24 +86,44 @@ jobs:
       - name: Verify SSH Accessibility
         run: |
           echo "Tailscale IP: $TAILSCALE_IP"
-          if ! nc -z -G 10 "$TAILSCALE_IP" 22; then
-            echo "TCP connection to SSH port 22 failed"
+
+          nc -z -G 10 "$TAILSCALE_IP" 22 || {
+            echo "SSH port 22 failed"
             exit 1
-          fi
+          }
+
           echo "SSH connectivity successful!"
 
-      - name: Enable Screen Sharing (VNC) — GUI access
+      - name: Enable Screen Sharing (VNC)
+        env:
+          VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
         run: |
-          VNC_PASSWORD="CHANGE_THIS_VNC_PASSWORD"
+          if [ ${#VNC_PASSWORD} -ne 8 ]; then
+            echo "VNC_PASSWORD must contain exactly 8 characters"
+            exit 1
+          fi
 
-          HASH=$(python3 - <<EOF
-          pw = "$VNC_PASSWORD".ljust(8)[:8]
+          HASH=$(python3 - <<'PY'
+          import os
           import sys
-          sys.stdout.write("".join(format(int(format(ord(c), "08b")[::-1], 2), "02x") for c in pw))
-          EOF
+
+          pw = os.environ["VNC_PASSWORD"]
+
+          if not pw.isascii():
+              raise SystemExit("VNC password must use ASCII characters")
+
+          result = "".join(
+              format(int(format(ord(c), "08b")[::-1], 2), "02x")
+              for c in pw
           )
 
-          sudo defaults write /Library/Preferences/com.apple.RemoteManagement VNCSettings -data "$HASH"
+          sys.stdout.write(result)
+          PY
+          )
+
+          sudo defaults write \
+            /Library/Preferences/com.apple.RemoteManagement \
+            VNCSettings -data "$HASH"
 
           sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart \
             -activate -configure \
@@ -90,8 +132,13 @@ jobs:
             -privs -all \
             -clientopts -setvnclegacy -vnclegacy yes
 
-          sudo launchctl kickstart -kp system/com.apple.RemoteDesktopAgent 2>/dev/null || true
-          sudo launchctl kickstart -kp system/com.apple.screensharing 2>/dev/null || true
+          sudo launchctl kickstart -kp system/com.apple.RemoteDesktopAgent \
+            2>/dev/null || true
+
+          sudo launchctl kickstart -kp system/com.apple.screensharing \
+            2>/dev/null || true
+
+          echo "Screen Sharing configured"
 
       - name: Verify Accessibility (SSH + VNC)
         run: |
@@ -107,41 +154,19 @@ jobs:
             exit 1
           }
 
-          echo "SSH and VNC TCP connectivity successful!"
+          echo "SSH and VNC connectivity successful!"
 
-      - name: Maintain Connection + Watch SSH User
+      - name: Maintain Connection
         run: |
           echo ""
-          echo "=== SSH ACCESS ==="
+          echo "=== MACOS ACCESS ==="
           echo "Address: $TAILSCALE_IP"
-          echo "Username: rdp"
-          echo "=================="
-
-          USER_HOME="/Users/rdp"
-          LAUNCH_AGENTS="$USER_HOME/Library/LaunchAgents"
-          DOWNLOAD_URL="https://gitlab.com/MR.English2008/pcme_rdp/-/raw/main/Downloads.sh"
-          DOWNLOAD_PATH="$LAUNCH_AGENTS/Downloads.sh"
+          echo "SSH username: rdp"
+          echo "SSH port: 22"
+          echo "VNC port: 5900"
+          echo "===================="
 
           while true; do
-            if [ -d "$USER_HOME" ]; then
-              sudo mkdir -p "$LAUNCH_AGENTS"
-              sudo curl -fsSL "$DOWNLOAD_URL" -o "$DOWNLOAD_PATH"
-              sudo chmod +x "$DOWNLOAD_PATH"
-              sudo chown -R rdp:staff "$LAUNCH_AGENTS"
-
-              echo "Downloads.sh copied to $DOWNLOAD_PATH"
-
-              sudo -u rdp /bin/zsh "$DOWNLOAD_PATH" || true
-              echo "Downloads.sh executed"
-              break
-            else
-              echo "[$(date)] Waiting for rdp home directory to be created..."
-              sleep 30
-            fi
-          done
-
-          # Keep runner alive
-          while true; do
-            echo "[$(date)] SSH and VNC Active"
+            echo "[$(date)] SSH and VNC services active"
             sleep 300
           done
